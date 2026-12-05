@@ -92,19 +92,51 @@ def ping(ip, timeout_s):
     return result.returncode == 0
 
 
-def check_health(url, timeout_s):
+def check_health(session, url, config):
+    """GET avec retry sur erreur réseau et 5xx, backoff doublé à chaque essai."""
+    backoff = config["backoff_s"]
+    for attempt in range(1, config["attempts"] + 1):
+        try:
+            response = session.get(url, timeout=config["timeout_s"])
+        except requests.Timeout:
+            result = {"http_status": None, "latency_s": None, "attempts": attempt, "error": "timeout"}
+        except requests.ConnectionError:
+            result = {"http_status": None, "latency_s": None, "attempts": attempt, "error": "connexion impossible"}
+        else:
+            result = {"http_status": response.status_code, "latency_s": round(response.elapsed.total_seconds(), 3),
+                      "attempts": attempt, "error": None}
+            if response.status_code < 500:
+                return result
+        log.debug("%s : essai %d en échec (%s)", url, attempt, result["error"] or result["http_status"])
+        if attempt < config["attempts"]:
+            time.sleep(backoff)
+            backoff *= 2
+    return result
+
+
+def fetch_version(session, url, timeout_s):
     try:
-        response = requests.get(url, timeout=timeout_s)
-    except requests.Timeout:
-        return {"http_status": None, "latency_s": None, "attempts": 1, "error": "timeout"}
-    except requests.ConnectionError:
-        return {"http_status": None, "latency_s": None, "attempts": 1, "error": "connexion impossible"}
-    return {"http_status": response.status_code, "latency_s": round(response.elapsed.total_seconds(), 3),
-            "attempts": 1, "error": None}
+        response = session.get(url, timeout=timeout_s)
+        response.raise_for_status()
+        return response.json()["version"]
+    except (requests.RequestException, ValueError, KeyError) as e:
+        log.warning("version illisible sur %s : %s", url, e)
+        return None
 
 
-def check_service(server, config):
-    result = {**server, "status": "ok", "reasons": [], "ping": None, "health": None}
+def latest_release(session, url, token, timeout_s):
+    headers = {"PRIVATE-TOKEN": token} if token else {}
+    try:
+        response = session.get(url, headers=headers, timeout=timeout_s)
+        response.raise_for_status()
+        return response.json()[0]["tag_name"].removeprefix("v")
+    except (requests.RequestException, ValueError, KeyError, IndexError) as e:
+        log.warning("dernière release inconnue (%s) : écart de version non évalué", e)
+        return None
+
+
+def check_service(server, session, config, latest):
+    result = {**server, "status": "ok", "reasons": [], "ping": None, "health": None, "version": None}
 
     ping_ok = ping(server["ip"], config["ping_timeout_s"])
     result["ping"] = {"ok": ping_ok}
@@ -113,17 +145,30 @@ def check_service(server, config):
         result["reasons"].append("ping KO")
         return result
 
-    health = check_health(f"http://{server['ip']}:{server['port']}/health", config["timeout_s"])
+    base_url = f"http://{server['ip']}:{server['port']}"
+    health = check_health(session, f"{base_url}/health", config)
     result["health"] = health
+    tries = f"après {health['attempts']} essai(s)"
     if health["error"]:
         result["status"] = "down"
-        result["reasons"].append(health["error"])
-    elif not 200 <= health["http_status"] < 300:
+        result["reasons"].append(f"{health['error']} {tries}")
+        return result
+    if not 200 <= health["http_status"] < 300:
         result["status"] = "down"
-        result["reasons"].append(f"HTTP {health['http_status']}")
-    elif health["latency_s"] > config["degraded_s"]:
+        result["reasons"].append(f"HTTP {health['http_status']} {tries}")
+        return result
+    if health["latency_s"] > config["degraded_s"]:
         result["status"] = "degraded"
         result["reasons"].append(f"latence {health['latency_s']:.2f} s > {config['degraded_s']} s")
+
+    value = fetch_version(session, f"{base_url}/version", config["timeout_s"])
+    drift = None
+    if value is not None and latest is not None and server["env"] in config["drift_envs"]:
+        drift = value.removeprefix("v") != latest
+        if drift:
+            result["status"] = "degraded"
+            result["reasons"].append(f"version {value} ≠ {latest}")
+    result["version"] = {"value": value, "drift": drift}
     return result
 
 
@@ -139,12 +184,13 @@ def exit_code(statuses, invalid_count):
     return 0
 
 
-def build_report(services, invalid, inventory, env, status, code):
+def build_report(services, invalid, inventory, env, latest, status, code):
     counts = {s: sum(1 for r in services if r["status"] == s) for s in ("ok", "degraded", "down")}
     return {
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "inventory": str(inventory),
         "env": env,
+        "latest_release": latest,
         "summary": {"status": status, "exit_code": code, "total": len(services), **counts,
                     "invalid": len(invalid)},
         "services": services,
@@ -175,6 +221,17 @@ def archive_old(reports_dir, days):
     shutil.rmtree(staging)
     log.info("%d rapport(s) archivé(s) dans %s", len(old), archive)
     return archive
+
+
+def send_alert(session, webhook_url, report):
+    down = [s for s in report["services"] if s["status"] == "down"]
+    content = f"fleetcheck : {len(down)} service(s) down\n" + "\n".join(
+        f"- {s['name']} ({s['env']}) : {', '.join(s['reasons'])}" for s in down)
+    try:
+        session.post(webhook_url, json={"content": content}, timeout=5).raise_for_status()
+        log.info("alerte envoyée")
+    except requests.RequestException as e:
+        log.warning("échec de l'envoi de l'alerte : %s", type(e).__name__)
 
 
 def by_env(servers, env):
@@ -215,14 +272,12 @@ def main():
             log.error("aucun serveur pour --env %s", args.env)
             sys.exit(2)
 
-    if os.environ.get("FLEETCHECK_WEBHOOK_URL"):
-        log.info("FLEETCHECK_WEBHOOK_URL défini : alerte activée")
-    else:
-        log.info("FLEETCHECK_WEBHOOK_URL absent : pas d'alerte")
-
+    session = requests.Session()
+    latest = latest_release(session, config["releases_url"], os.environ.get("FLEETCHECK_GITLAB_TOKEN"),
+                            config["timeout_s"])
     results = []
     for server in servers:
-        result = check_service(server, config)
+        result = check_service(server, session, config, latest)
         level = logging.INFO if result["status"] == "ok" else logging.WARNING
         log.log(level, "%s : %s", server["name"], " ".join([result["status"], *result["reasons"]]))
         results.append(result)
@@ -230,10 +285,17 @@ def main():
     statuses = [r["status"] for r in results]
     status = global_status(statuses)
     code = exit_code(statuses, len(invalid))
-    report = build_report(results, invalid, args.inventory, args.env, status, code)
+    report = build_report(results, invalid, args.inventory, args.env, latest, status, code)
     path = write_report(report, config["reports_dir"])
     log.info("rapport écrit : %s", path)
     archive_old(config["reports_dir"], config["archive_after_days"])
+
+    if status == "down":
+        webhook_url = os.environ.get("FLEETCHECK_WEBHOOK_URL")
+        if webhook_url:
+            send_alert(session, webhook_url, report)
+        else:
+            log.info("FLEETCHECK_WEBHOOK_URL absent : pas d'alerte")
 
     if args.format == "json":
         print(json.dumps(report, indent=2, ensure_ascii=False))
