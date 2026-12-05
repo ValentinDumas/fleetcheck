@@ -4,8 +4,11 @@ import ipaddress
 import json
 import logging
 import os
+import shutil
 import sys
+import time
 from datetime import datetime
+from pathlib import Path
 
 HEADER = ["name", "env", "ip", "port", "role"]
 
@@ -91,6 +94,31 @@ def build_report(servers, invalid):
     }
 
 
+def write_report(report, reports_dir):
+    reports_dir = Path(reports_dir)
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    path = reports_dir / f"report-{datetime.now():%Y-%m-%dT%H%M%S}.json"
+    path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def archive_old(reports_dir, days):
+    """Zippe les rapports de plus de `days` jours, puis les supprime."""
+    limit = time.time() - days * 86400
+    old = [e for e in os.scandir(reports_dir)
+           if e.is_file() and e.name.startswith("report-") and e.stat().st_mtime < limit]
+    if not old:
+        return None
+    staging = Path(reports_dir) / f"archive-{datetime.now():%Y-%m-%dT%H%M%S}"
+    staging.mkdir()
+    for entry in old:
+        shutil.move(entry.path, staging / entry.name)
+    archive = shutil.make_archive(str(staging), "zip", staging)
+    shutil.rmtree(staging)
+    log.info("%d rapport(s) archivé(s) dans %s", len(old), archive)
+    return archive
+
+
 def by_env(servers, env):
     return [s for s in servers if s["env"] == env]
 
@@ -148,9 +176,9 @@ def main():
         log.info("FLEETCHECK_WEBHOOK_URL absent : pas d'alerte")
 
     report = build_report(servers, invalid)
-    with open("report.json", "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, ensure_ascii=False)
-    log.info("rapport écrit : report.json")
+    path = write_report(report, config["reports_dir"])
+    log.info("rapport écrit : %s", path)
+    archive_old(config["reports_dir"], config["archive_after_days"])
 
     if args.format == "json":
         print(json.dumps(report, indent=2, ensure_ascii=False))
