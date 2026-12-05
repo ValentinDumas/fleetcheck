@@ -4,13 +4,17 @@ import ipaddress
 import json
 import logging
 import os
+import platform
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
 HEADER = ["name", "env", "ip", "port", "role"]
+
+SEVERITY = {"ok": 0, "degraded": 1, "down": 2}
 
 log = logging.getLogger("fleetcheck")
 
@@ -77,6 +81,29 @@ def load_config(path):
         sys.exit(2)
 
 
+def ping(ip, timeout_s):
+    count = "-n" if platform.system() == "Windows" else "-c"
+    try:
+        result = subprocess.run(["ping", count, "1", ip], capture_output=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return False
+    return result.returncode == 0
+
+
+def check_service(server, config):
+    result = {**server, "status": "ok", "reasons": [], "ping": None}
+    ping_ok = ping(server["ip"], config["ping_timeout_s"])
+    result["ping"] = {"ok": ping_ok}
+    if not ping_ok:
+        result["status"] = "down"
+        result["reasons"].append("ping KO")
+    return result
+
+
+def global_status(statuses):
+    return max(statuses, key=SEVERITY.__getitem__, default="ok")
+
+
 def exit_code(statuses, invalid_count):
     if invalid_count:
         return 2
@@ -85,11 +112,15 @@ def exit_code(statuses, invalid_count):
     return 0
 
 
-def build_report(servers, invalid):
+def build_report(services, invalid, inventory, env, status, code):
+    counts = {s: sum(1 for r in services if r["status"] == s) for s in ("ok", "degraded", "down")}
     return {
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "summary": {"total": len(servers), "invalid": len(invalid)},
-        "services": servers,
+        "inventory": str(inventory),
+        "env": env,
+        "summary": {"status": status, "exit_code": code, "total": len(services), **counts,
+                    "invalid": len(invalid)},
+        "services": services,
         "invalid_lines": invalid,
     }
 
@@ -123,31 +154,18 @@ def by_env(servers, env):
     return [s for s in servers if s["env"] == env]
 
 
-def by_role(servers, role):
-    return [s for s in servers if s["role"] == role]
-
-
-def count_by(servers, key):
-    counts = {}
-    for server in servers:
-        counts[server[key]] = counts.get(server[key], 0) + 1
-    return counts
-
-
-def format_counts(counts):
-    return ", ".join(f"{value} {count}" for value, count in counts.items())
-
-
-def print_summary(servers, invalid):
-    print(f"{len(servers)} serveurs valides, {len(invalid)} invalides")
-    print(f"par env : {format_counts(count_by(servers, 'env'))}")
-    print(f"par rôle : {format_counts(count_by(servers, 'role'))}")
-    prod_web = by_role(by_env(servers, "prod"), "web")
-    print(f"prod/web : {', '.join(s['name'] for s in prod_web)}")
+def as_text(report):
+    lines = [f"{s['status']:<9} {s['name']:<12} {s['env']:<8} {', '.join(s['reasons'])}".rstrip()
+             for s in report["services"]]
+    lines += [f"invalide  ligne {i['line']} : {i['error']}" for i in report["invalid_lines"]]
+    sm = report["summary"]
+    lines.append(f"\n{sm['status'].upper()} : {sm['ok']} ok, {sm['degraded']} degraded, {sm['down']} down, "
+                 f"{sm['invalid']} invalide(s)")
+    return "\n".join(lines)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Inventaire d'un parc de serveurs.")
+    parser = argparse.ArgumentParser(description="Contrôle de santé d'un parc de serveurs.")
     parser.add_argument("--inventory", default="servers.csv", help="fichier CSV d'inventaire (défaut : servers.csv)")
     parser.add_argument("--env", help="ne garder que cet environnement")
     parser.add_argument("--format", choices=["text", "json"], default="text", help="format de la sortie standard")
@@ -175,7 +193,17 @@ def main():
     else:
         log.info("FLEETCHECK_WEBHOOK_URL absent : pas d'alerte")
 
-    report = build_report(servers, invalid)
+    results = []
+    for server in servers:
+        result = check_service(server, config)
+        level = logging.INFO if result["status"] == "ok" else logging.WARNING
+        log.log(level, "%s : %s", server["name"], " ".join([result["status"], *result["reasons"]]))
+        results.append(result)
+
+    statuses = [r["status"] for r in results]
+    status = global_status(statuses)
+    code = exit_code(statuses, len(invalid))
+    report = build_report(results, invalid, args.inventory, args.env, status, code)
     path = write_report(report, config["reports_dir"])
     log.info("rapport écrit : %s", path)
     archive_old(config["reports_dir"], config["archive_after_days"])
@@ -183,9 +211,9 @@ def main():
     if args.format == "json":
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        print_summary(servers, invalid)
+        print(as_text(report))
 
-    sys.exit(exit_code([], len(invalid)))
+    sys.exit(code)
 
 
 if __name__ == "__main__":
