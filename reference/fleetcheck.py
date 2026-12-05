@@ -12,6 +12,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import requests
+
 HEADER = ["name", "env", "ip", "port", "role"]
 
 SEVERITY = {"ok": 0, "degraded": 1, "down": 2}
@@ -90,13 +92,38 @@ def ping(ip, timeout_s):
     return result.returncode == 0
 
 
+def check_health(url, timeout_s):
+    try:
+        response = requests.get(url, timeout=timeout_s)
+    except requests.Timeout:
+        return {"http_status": None, "latency_s": None, "attempts": 1, "error": "timeout"}
+    except requests.ConnectionError:
+        return {"http_status": None, "latency_s": None, "attempts": 1, "error": "connexion impossible"}
+    return {"http_status": response.status_code, "latency_s": round(response.elapsed.total_seconds(), 3),
+            "attempts": 1, "error": None}
+
+
 def check_service(server, config):
-    result = {**server, "status": "ok", "reasons": [], "ping": None}
+    result = {**server, "status": "ok", "reasons": [], "ping": None, "health": None}
+
     ping_ok = ping(server["ip"], config["ping_timeout_s"])
     result["ping"] = {"ok": ping_ok}
     if not ping_ok:
         result["status"] = "down"
         result["reasons"].append("ping KO")
+        return result
+
+    health = check_health(f"http://{server['ip']}:{server['port']}/health", config["timeout_s"])
+    result["health"] = health
+    if health["error"]:
+        result["status"] = "down"
+        result["reasons"].append(health["error"])
+    elif not 200 <= health["http_status"] < 300:
+        result["status"] = "down"
+        result["reasons"].append(f"HTTP {health['http_status']}")
+    elif health["latency_s"] > config["degraded_s"]:
+        result["status"] = "degraded"
+        result["reasons"].append(f"latence {health['latency_s']:.2f} s > {config['degraded_s']} s")
     return result
 
 
